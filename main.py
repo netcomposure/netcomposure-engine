@@ -1,5 +1,7 @@
 import hashlib
 import os
+import re
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from dotenv import load_dotenv
@@ -306,3 +308,163 @@ async def scan_dependencies(
         "automated_response": automated_response,
         "results": results,
     }
+
+
+# ---------------------------------------------------------------------------
+# Detector 3: Active Defense — real-time request firewall
+# ---------------------------------------------------------------------------
+
+ATTACK_SIGNATURES = [
+    ("SQL injection", re.compile(r"(\bor\b\s+1\s*=\s*1)|(--)|(;\s*drop\s+table)|(\bunion\b\s+\bselect\b)", re.IGNORECASE)),
+    ("Script injection (XSS)", re.compile(r"<script|javascript:|onerror\s*=|onload\s*=", re.IGNORECASE)),
+    ("Path traversal", re.compile(r"\.\./|\.\.\\", re.IGNORECASE)),
+]
+
+
+def is_ip_blocked(project_id: str, ip: str) -> bool:
+    result = (
+        supabase.table("blocked_ips")
+        .select("id")
+        .eq("project_id", project_id)
+        .eq("ip", ip)
+        .limit(1)
+        .execute()
+    )
+    return len(result.data) > 0
+
+
+def block_ip(project_id: str, ip: str, reason: str):
+    supabase.table("blocked_ips").insert(
+        {"project_id": project_id, "ip": ip, "reason": reason}
+    ).execute()
+
+
+def scan_payload_for_attacks(data: dict) -> list[str]:
+    """Check every string value in the submitted data against known
+    attack patterns. Returns a list of matched attack type names."""
+    matched = []
+    for value in data.values():
+        if not isinstance(value, str):
+            continue
+        for attack_name, pattern in ATTACK_SIGNATURES:
+            if pattern.search(value) and attack_name not in matched:
+                matched.append(attack_name)
+    return matched
+
+
+@app.post("/v1/check-request")
+async def check_request(
+    payload: dict,
+    authorization: str | None = Header(default=None),
+):
+    """The 'bodyguard at the door.' A developer's app calls this before
+    processing any incoming request, sending the sender's IP and the
+    submitted data. We return allow/block instantly."""
+    api_key = extract_api_key(authorization)
+    project_id = get_project_for_key(api_key)
+
+    ip = payload.get("ip", "unknown")
+    data = payload.get("data", {})
+
+    if is_ip_blocked(project_id, ip):
+        return {
+            "status": "blocked",
+            "reason": "ip_blocked",
+            "message": f"IP {ip} is on this project's blocklist.",
+        }
+
+    matched_attacks = scan_payload_for_attacks(data)
+
+    if matched_attacks:
+        attack_list = ", ".join(matched_attacks)
+        title = f"Blocked request: {attack_list}"
+        detail = (
+            f"A request from IP {ip} was blocked because it matched known "
+            f"attack patterns: {attack_list}. The request was rejected "
+            f"before reaching your application."
+        )
+        create_finding(project_id, title, "high", detail)
+        block_ip(project_id, ip, f"Matched attack pattern: {attack_list}")
+
+        return {
+            "status": "blocked",
+            "reason": "attack_pattern_detected",
+            "matched": matched_attacks,
+            "message": (
+                f"This request was blocked. It matched known attack "
+                f"patterns: {attack_list}. The sending IP has been added "
+                f"to your blocklist."
+            ),
+        }
+
+    return {"status": "allowed", "message": "No known threats detected in this request."}
+
+
+# ---------------------------------------------------------------------------
+# Detector 4: Brute-force / repeated-failure detection
+# ---------------------------------------------------------------------------
+
+FAILED_LOGIN_THRESHOLD = 5
+FAILED_LOGIN_WINDOW_MINUTES = 2
+
+
+@app.post("/v1/report-event")
+async def report_event(
+    payload: dict,
+    authorization: str | None = Header(default=None),
+):
+    """The developer reports events like failed logins as they happen.
+    Repeated failures from the same IP in a short window trigger an
+    automatic block — real escalation, no human needed."""
+    api_key = extract_api_key(authorization)
+    project_id = get_project_for_key(api_key)
+
+    event_type = payload.get("event_type")
+    ip = payload.get("ip", "unknown")
+
+    if event_type != "failed_login":
+        return {"status": "recorded", "note": "Event type not actively monitored yet."}
+
+    supabase.table("login_attempts").insert(
+        {"project_id": project_id, "ip": ip}
+    ).execute()
+
+    window_start = (
+        datetime.now(timezone.utc) - timedelta(minutes=FAILED_LOGIN_WINDOW_MINUTES)
+    ).isoformat()
+
+    recent_attempts = (
+        supabase.table("login_attempts")
+        .select("id")
+        .eq("project_id", project_id)
+        .eq("ip", ip)
+        .gte("created_at", window_start)
+        .execute()
+    )
+
+    attempt_count = len(recent_attempts.data)
+
+    if attempt_count >= FAILED_LOGIN_THRESHOLD:
+        if not is_ip_blocked(project_id, ip):
+            reason = (
+                f"{attempt_count} failed login attempts within "
+                f"{FAILED_LOGIN_WINDOW_MINUTES} minutes."
+            )
+            block_ip(project_id, ip, reason)
+
+            create_finding(
+                project_id,
+                "Automated action: IP blocked (brute-force pattern)",
+                "high",
+                f"IP {ip} was automatically blocked after {reason} "
+                f"This pattern is consistent with a brute-force or "
+                f"credential-stuffing attack.",
+            )
+
+            return {
+                "status": "blocked",
+                "attempt_count": attempt_count,
+                "message": f"IP {ip} has been automatically blocked.",
+            }
+
+    return {"status": "recorded", "attempt_count": attempt_count}
