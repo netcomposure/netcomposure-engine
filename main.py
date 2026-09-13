@@ -24,6 +24,11 @@ app.add_middleware(
 )
 
 
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+
 def get_project_for_key(api_key: str) -> str:
     """Look up which project owns this API key. Reject if missing or revoked."""
     result = (
@@ -64,8 +69,29 @@ def create_finding(project_id: str, title: str, severity: str, detail: str):
     ).execute()
 
 
+def auto_revoke_key(api_key: str, project_id: str, reason: str):
+    """Free-tier auto-remediation: automatically revoke a key that reported
+    a critical, confirmed threat. Reversible — the developer can always
+    generate a new key from their dashboard."""
+    supabase.table("api_keys").update({"revoked": True}).eq("key", api_key).execute()
+
+    create_finding(
+        project_id,
+        "Automated action: API key revoked",
+        "high",
+        f"Net Composure automatically revoked this project's API key. "
+        f"Reason: {reason} This is a reversible action — generate a new "
+        f"key from your dashboard once you've resolved the issue.",
+    )
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "Net Composure Engine"}
+
+
 # ---------------------------------------------------------------------------
-# Malware scanning (file hash lookup against MalwareBazaar)
+# Detector 1: Malware scanning (file hash lookup against MalwareBazaar)
 # ---------------------------------------------------------------------------
 
 
@@ -81,11 +107,6 @@ async def lookup_malware_bazaar(sha256_hash: str) -> dict | None:
     if data.get("query_status") == "ok" and data.get("data"):
         return data["data"][0]
     return None
-
-
-@app.get("/")
-def health_check():
-    return {"status": "ok", "service": "Net Composure Engine"}
 
 
 @app.post("/v1/scan-file")
@@ -111,15 +132,24 @@ async def scan_file(
         )
         create_finding(project_id, title, "critical", detail)
 
+        auto_revoke_key(
+            api_key,
+            project_id,
+            f"a critical malware finding ({malware_family}) was detected "
+            f"from a request using this key.",
+        )
+
         return {
             "status": "malicious",
             "severity": "critical",
             "malware_family": malware_family,
             "sha256": sha256_hash,
             "action": "block",
+            "automated_response": "api_key_revoked",
             "message": (
-                "This file matches known malware. Your app should reject or "
-                "quarantine it immediately."
+                "This file matches known malware. Your API key has been "
+                "automatically revoked as a precaution. Generate a new key "
+                "from your dashboard once resolved."
             ),
         }
 
@@ -142,7 +172,7 @@ async def scan_file(
 
 
 # ---------------------------------------------------------------------------
-# Dependency vulnerability scanning (via OSV.dev)
+# Detector 2: Dependency vulnerability scanning (via OSV.dev)
 # ---------------------------------------------------------------------------
 
 
@@ -164,15 +194,33 @@ async def check_dependency_vulnerabilities(
 
 
 def severity_from_osv(vuln: dict) -> str:
-    """OSV doesn't always give a clean severity label, so we make a
-    reasonable judgment call based on what's present."""
+    """OSV entries store severity in different places depending on which
+    source database the entry came from. Check all the common locations."""
+    database_specific = vuln.get("database_specific", {})
+    db_severity = database_specific.get("severity", "")
+    if db_severity:
+        db_severity = db_severity.upper()
+        if db_severity == "CRITICAL":
+            return "critical"
+        if db_severity == "HIGH":
+            return "high"
+        if db_severity in ("MODERATE", "MEDIUM"):
+            return "medium"
+        if db_severity == "LOW":
+            return "low"
+
     severity_list = vuln.get("severity", [])
     if severity_list:
-        score_str = severity_list[0].get("score", "")
-        if "CRITICAL" in score_str.upper():
+        score_str = severity_list[0].get("score", "").upper()
+        if "CRITICAL" in score_str or "9." in score_str or "10." in score_str:
             return "critical"
-        if "HIGH" in score_str.upper() or "9." in score_str or "10." in score_str:
+        if "HIGH" in score_str:
             return "high"
+
+    summary = vuln.get("summary", "").upper()
+    if "CRITICAL" in summary:
+        return "critical"
+
     return "medium"
 
 
@@ -197,6 +245,7 @@ async def scan_dependencies(
         )
 
     results = []
+    highest_severity_found = None
 
     for dep in dependencies:
         name = dep.get("name")
@@ -211,6 +260,9 @@ async def scan_dependencies(
                 vuln_id = vuln.get("id", "unknown")
                 summary = vuln.get("summary", "No summary provided.")
                 severity = severity_from_osv(vuln)
+
+                if severity == "critical":
+                    highest_severity_found = "critical"
 
                 title = f"Vulnerable dependency: {name}@{version} ({vuln_id})"
                 detail = (
@@ -237,9 +289,20 @@ async def scan_dependencies(
             )
             create_finding(project_id, title, "info", detail)
 
+    automated_response = None
+    if highest_severity_found == "critical":
+        auto_revoke_key(
+            api_key,
+            project_id,
+            "a critical-severity dependency vulnerability was detected "
+            "from a request using this key.",
+        )
+        automated_response = "api_key_revoked"
+
     return {
         "status": "completed",
         "dependencies_checked": len(dependencies),
         "vulnerabilities_found": len(results),
+        "automated_response": automated_response,
         "results": results,
     }
