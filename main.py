@@ -32,7 +32,6 @@ app.add_middleware(
 
 
 def get_project_for_key(api_key: str) -> str:
-    """Look up which project owns this API key. Reject if missing or revoked."""
     result = (
         supabase.table("api_keys")
         .select("project_id, revoked")
@@ -49,6 +48,19 @@ def get_project_for_key(api_key: str) -> str:
         raise HTTPException(status_code=401, detail="This API key has been revoked.")
 
     return row["project_id"]
+
+
+def get_project_plan(project_id: str) -> str:
+    result = (
+        supabase.table("projects")
+        .select("plan")
+        .eq("id", project_id)
+        .limit(1)
+        .execute()
+    )
+    if not result.data:
+        return "free"
+    return result.data[0].get("plan", "free")
 
 
 def extract_api_key(authorization: str | None) -> str:
@@ -72,9 +84,6 @@ def create_finding(project_id: str, title: str, severity: str, detail: str):
 
 
 def auto_revoke_key(api_key: str, project_id: str, reason: str):
-    """Free-tier auto-remediation: automatically revoke a key that reported
-    a critical, confirmed threat. Reversible — the developer can always
-    generate a new key from their dashboard."""
     supabase.table("api_keys").update({"revoked": True}).eq("key", api_key).execute()
 
     create_finding(
@@ -98,7 +107,6 @@ def health_check():
 
 
 async def lookup_malware_bazaar(sha256_hash: str) -> dict | None:
-    """Check a file hash against MalwareBazaar's free public database."""
     async with httpx.AsyncClient(timeout=10.0) as client:
         response = await client.post(
             "https://mb-api.abuse.ch/api/v1/",
@@ -181,7 +189,6 @@ async def scan_file(
 async def check_dependency_vulnerabilities(
     name: str, version: str, ecosystem: str
 ) -> list[dict]:
-    """Query OSV.dev for known vulnerabilities in a specific package version."""
     async with httpx.AsyncClient(timeout=10.0) as client:
         response = await client.post(
             "https://api.osv.dev/v1/query",
@@ -196,8 +203,6 @@ async def check_dependency_vulnerabilities(
 
 
 def severity_from_osv(vuln: dict) -> str:
-    """OSV entries store severity in different places depending on which
-    source database the entry came from. Check all the common locations."""
     database_specific = vuln.get("database_specific", {})
     db_severity = database_specific.get("severity", "")
     if db_severity:
@@ -226,6 +231,17 @@ def severity_from_osv(vuln: dict) -> str:
     return "medium"
 
 
+def get_fixed_version(vuln: dict) -> str | None:
+    """Premium feature: dig through OSV's affected-version ranges to find
+    the exact version that resolves this vulnerability, if OSV lists one."""
+    for affected in vuln.get("affected", []):
+        for version_range in affected.get("ranges", []):
+            for event in version_range.get("events", []):
+                if "fixed" in event:
+                    return event["fixed"]
+    return None
+
+
 @app.post("/v1/scan-dependencies")
 async def scan_dependencies(
     payload: dict,
@@ -233,6 +249,7 @@ async def scan_dependencies(
 ):
     api_key = extract_api_key(authorization)
     project_id = get_project_for_key(api_key)
+    plan = get_project_plan(project_id)
 
     ecosystem = payload.get("ecosystem", "npm")
     dependencies = payload.get("dependencies", [])
@@ -274,6 +291,40 @@ async def scan_dependencies(
                 )
                 create_finding(project_id, title, severity, detail)
 
+                fixed_version = None
+
+                if severity in ("critical", "high") and plan == "premium":
+                    fixed_version = get_fixed_version(vuln)
+                    if fixed_version:
+                        create_finding(
+                            project_id,
+                            f"Premium: Smart patch suggestion for {name}",
+                            "medium",
+                            f"Upgrade {name} from {version} to {fixed_version} "
+                            f"to resolve {vuln_id}. This version has been "
+                            f"identified as the earliest release that fixes "
+                            f"this vulnerability, based on public vulnerability "
+                            f"data.",
+                        )
+                    else:
+                        create_finding(
+                            project_id,
+                            f"Premium: No confirmed fix version yet for {name}",
+                            "info",
+                            f"{vuln_id} does not yet list a confirmed patched "
+                            f"version in public vulnerability data. Monitor "
+                            f"for updates or consider an alternative package.",
+                        )
+                elif severity in ("critical", "high") and plan == "free":
+                    create_finding(
+                        project_id,
+                        "Upgrade to Premium for exact patch suggestions",
+                        "info",
+                        f"Net Composure Premium can identify the exact patched "
+                        f"version that resolves {vuln_id} automatically. "
+                        f"Upgrade this project from its dashboard page.",
+                    )
+
                 results.append(
                     {
                         "package": name,
@@ -281,6 +332,7 @@ async def scan_dependencies(
                         "vulnerability_id": vuln_id,
                         "severity": severity,
                         "summary": summary,
+                        "suggested_fix_version": fixed_version,
                     }
                 )
         else:
@@ -303,6 +355,7 @@ async def scan_dependencies(
 
     return {
         "status": "completed",
+        "plan": plan,
         "dependencies_checked": len(dependencies),
         "vulnerabilities_found": len(results),
         "automated_response": automated_response,
@@ -340,8 +393,6 @@ def block_ip(project_id: str, ip: str, reason: str):
 
 
 def scan_payload_for_attacks(data: dict) -> list[str]:
-    """Check every string value in the submitted data against known
-    attack patterns. Returns a list of matched attack type names."""
     matched = []
     for value in data.values():
         if not isinstance(value, str):
@@ -357,9 +408,6 @@ async def check_request(
     payload: dict,
     authorization: str | None = Header(default=None),
 ):
-    """The 'bodyguard at the door.' A developer's app calls this before
-    processing any incoming request, sending the sender's IP and the
-    submitted data. We return allow/block instantly."""
     api_key = extract_api_key(authorization)
     project_id = get_project_for_key(api_key)
 
@@ -413,9 +461,6 @@ async def report_event(
     payload: dict,
     authorization: str | None = Header(default=None),
 ):
-    """The developer reports events like failed logins as they happen.
-    Repeated failures from the same IP in a short window trigger an
-    automatic block — real escalation, no human needed."""
     api_key = extract_api_key(authorization)
     project_id = get_project_for_key(api_key)
 
