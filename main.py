@@ -1,6 +1,5 @@
 import hashlib
 import os
-from datetime import datetime, timezone
 
 import httpx
 from dotenv import load_dotenv
@@ -54,6 +53,22 @@ def extract_api_key(authorization: str | None) -> str:
     return authorization.removeprefix("Bearer ").strip()
 
 
+def create_finding(project_id: str, title: str, severity: str, detail: str):
+    supabase.table("findings").insert(
+        {
+            "project_id": project_id,
+            "title": title,
+            "severity": severity,
+            "detail": detail,
+        }
+    ).execute()
+
+
+# ---------------------------------------------------------------------------
+# Malware scanning (file hash lookup against MalwareBazaar)
+# ---------------------------------------------------------------------------
+
+
 async def lookup_malware_bazaar(sha256_hash: str) -> dict | None:
     """Check a file hash against MalwareBazaar's free public database."""
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -66,17 +81,6 @@ async def lookup_malware_bazaar(sha256_hash: str) -> dict | None:
     if data.get("query_status") == "ok" and data.get("data"):
         return data["data"][0]
     return None
-
-
-def create_finding(project_id: str, title: str, severity: str, detail: str):
-    supabase.table("findings").insert(
-        {
-            "project_id": project_id,
-            "title": title,
-            "severity": severity,
-            "detail": detail,
-        }
-    ).execute()
 
 
 @app.get("/")
@@ -119,7 +123,7 @@ async def scan_file(
             ),
         }
 
-    title = f"File scanned: no known threats matched"
+    title = "File scanned: no known threats matched"
     detail = (
         f"File '{file.filename}' (SHA-256: {sha256_hash}) did not match any "
         f"known malware signature at time of scan. This does not guarantee "
@@ -134,4 +138,108 @@ async def scan_file(
         "sha256": sha256_hash,
         "action": "allow",
         "message": "No known threats matched.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dependency vulnerability scanning (via OSV.dev)
+# ---------------------------------------------------------------------------
+
+
+async def check_dependency_vulnerabilities(
+    name: str, version: str, ecosystem: str
+) -> list[dict]:
+    """Query OSV.dev for known vulnerabilities in a specific package version."""
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        response = await client.post(
+            "https://api.osv.dev/v1/query",
+            json={
+                "version": version,
+                "package": {"name": name, "ecosystem": ecosystem},
+            },
+        )
+        data = response.json()
+
+    return data.get("vulns", [])
+
+
+def severity_from_osv(vuln: dict) -> str:
+    """OSV doesn't always give a clean severity label, so we make a
+    reasonable judgment call based on what's present."""
+    severity_list = vuln.get("severity", [])
+    if severity_list:
+        score_str = severity_list[0].get("score", "")
+        if "CRITICAL" in score_str.upper():
+            return "critical"
+        if "HIGH" in score_str.upper() or "9." in score_str or "10." in score_str:
+            return "high"
+    return "medium"
+
+
+@app.post("/v1/scan-dependencies")
+async def scan_dependencies(
+    payload: dict,
+    authorization: str | None = Header(default=None),
+):
+    api_key = extract_api_key(authorization)
+    project_id = get_project_for_key(api_key)
+
+    ecosystem = payload.get("ecosystem", "npm")
+    dependencies = payload.get("dependencies", [])
+
+    if not dependencies:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                'Send a body like: {"ecosystem": "npm", "dependencies": '
+                '[{"name": "lodash", "version": "4.17.11"}]}'
+            ),
+        )
+
+    results = []
+
+    for dep in dependencies:
+        name = dep.get("name")
+        version = dep.get("version")
+        if not name or not version:
+            continue
+
+        vulns = await check_dependency_vulnerabilities(name, version, ecosystem)
+
+        if vulns:
+            for vuln in vulns:
+                vuln_id = vuln.get("id", "unknown")
+                summary = vuln.get("summary", "No summary provided.")
+                severity = severity_from_osv(vuln)
+
+                title = f"Vulnerable dependency: {name}@{version} ({vuln_id})"
+                detail = (
+                    f"{summary} Affects {name} version {version}. "
+                    f"Reference: {vuln_id}. Recommended action: upgrade to a "
+                    f"patched version as soon as possible."
+                )
+                create_finding(project_id, title, severity, detail)
+
+                results.append(
+                    {
+                        "package": name,
+                        "version": version,
+                        "vulnerability_id": vuln_id,
+                        "severity": severity,
+                        "summary": summary,
+                    }
+                )
+        else:
+            title = f"Dependency checked: {name}@{version}"
+            detail = (
+                f"{name} version {version} did not match any known "
+                f"vulnerability at time of scan."
+            )
+            create_finding(project_id, title, "info", detail)
+
+    return {
+        "status": "completed",
+        "dependencies_checked": len(dependencies),
+        "vulnerabilities_found": len(results),
+        "results": results,
     }
