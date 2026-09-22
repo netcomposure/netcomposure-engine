@@ -14,7 +14,7 @@ load_dotenv()
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-RESEND_API_KEY = os.environ.get("re_8KKdcUWh_GZ6uqJLRsRo6j393kwFz5EFD")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 ALERT_FROM_EMAIL = os.environ.get("ALERT_FROM_EMAIL", "alerts@resend.dev")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
@@ -291,7 +291,7 @@ def get_fixed_version(vuln: dict) -> str | None:
 
 
 async def rescan_tracked_dependencies():
-    """Re-check every tracked dependency for projects with an active key."""
+    """Re-check dependencies without duplicating recent vulnerability findings."""
     result = supabase.table("tracked_dependencies").select("*").execute()
 
     for dep in result.data:
@@ -311,12 +311,33 @@ async def rescan_tracked_dependencies():
         vulns = await check_dependency_vulnerabilities(
             dep["name"], dep["version"], dep["ecosystem"]
         )
+        if not vulns:
+            continue
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+
         for vuln in vulns:
             vuln_id = vuln.get("id", "unknown")
+            title = (
+                f"[Scheduled scan] Vulnerable dependency: "
+                f"{dep['name']}@{dep['version']} ({vuln_id})"
+            )
+            existing = (
+                supabase.table("findings")
+                .select("id")
+                .eq("project_id", project_id)
+                .eq("title", title)
+                .gte("created_at", cutoff)
+                .limit(1)
+                .execute()
+            )
+            if existing.data:
+                continue
+
             severity = severity_from_osv(vuln)
             create_finding(
                 project_id,
-                f"[Scheduled scan] Vulnerable dependency: {dep['name']}@{dep['version']} ({vuln_id})",
+                title,
                 severity,
                 f"{vuln.get('summary', '')} Detected during routine scheduled scan.",
             )
@@ -620,16 +641,25 @@ async def report_activity(
     return {"status": "recorded", "event_count": event_count}
 
 
-SCAN_INTERVAL_SECONDS = 300
+SCAN_INTERVAL_SECONDS = 300  # website health check - every 5 min
+DEPENDENCY_RESCAN_HOURS = 24  # dependency rescan - once per day
 background_monitor_task: asyncio.Task | None = None
+_last_dependency_rescan = datetime.now(timezone.utc) - timedelta(
+    hours=DEPENDENCY_RESCAN_HOURS
+)
 
 
 async def background_monitor_loop():
+    global _last_dependency_rescan
+
     while True:
-        try:
-            await rescan_tracked_dependencies()
-        except Exception as exc:
-            print(f"Scheduled dependency rescan error: {exc}")
+        now = datetime.now(timezone.utc)
+        if now - _last_dependency_rescan >= timedelta(hours=DEPENDENCY_RESCAN_HOURS):
+            try:
+                await rescan_tracked_dependencies()
+                _last_dependency_rescan = now
+            except Exception as exc:
+                print(f"Scheduled dependency rescan error: {exc}")
 
         await asyncio.sleep(SCAN_INTERVAL_SECONDS)
 
