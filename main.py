@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import re
@@ -13,6 +14,8 @@ load_dotenv()
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
+ALERT_FROM_EMAIL = os.environ.get("ALERT_FROM_EMAIL", "alerts@resend.dev")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
@@ -82,6 +85,53 @@ def create_finding(project_id: str, title: str, severity: str, detail: str):
             "detail": detail,
         }
     ).execute()
+
+    if severity in ("critical", "high"):
+        asyncio.create_task(send_alert_email(project_id, title, severity, detail))
+
+
+async def send_alert_email(project_id: str, title: str, severity: str, detail: str):
+    """Send a real email the moment a critical/high finding is created."""
+    if not RESEND_API_KEY:
+        return
+
+    project_result = (
+        supabase.table("projects")
+        .select("owner, name")
+        .eq("id", project_id)
+        .limit(1)
+        .execute()
+    )
+    if not project_result.data:
+        return
+
+    owner_id = project_result.data[0]["owner"]
+    project_name = project_result.data[0]["name"]
+
+    user_result = supabase.auth.admin.get_user_by_id(owner_id)
+    to_email = getattr(user_result.user, "email", None) if user_result else None
+    if not to_email:
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await client.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
+                json={
+                    "from": f"Net Composure <{ALERT_FROM_EMAIL}>",
+                    "to": [to_email],
+                    "subject": f"[{severity.upper()}] {title} - {project_name}",
+                    "html": (
+                        f"<p><strong>{title}</strong></p>"
+                        f"<p>Severity: {severity}</p>"
+                        f"<p>{detail}</p>"
+                        f"<p>Project: {project_name}</p>"
+                    ),
+                },
+            )
+    except Exception as exc:
+        print(f"Alert email failed: {exc}")
 
 
 def auto_revoke_key(api_key: str, project_id: str, reason: str):
@@ -238,6 +288,38 @@ def get_fixed_version(vuln: dict) -> str | None:
                 if "fixed" in event:
                     return event["fixed"]
     return None
+
+
+async def rescan_tracked_dependencies():
+    """Re-check every tracked dependency for projects with an active key."""
+    result = supabase.table("tracked_dependencies").select("*").execute()
+
+    for dep in result.data:
+        project_id = dep["project_id"]
+
+        key_check = (
+            supabase.table("api_keys")
+            .select("id")
+            .eq("project_id", project_id)
+            .eq("revoked", False)
+            .limit(1)
+            .execute()
+        )
+        if not key_check.data:
+            continue
+
+        vulns = await check_dependency_vulnerabilities(
+            dep["name"], dep["version"], dep["ecosystem"]
+        )
+        for vuln in vulns:
+            vuln_id = vuln.get("id", "unknown")
+            severity = severity_from_osv(vuln)
+            create_finding(
+                project_id,
+                f"[Scheduled scan] Vulnerable dependency: {dep['name']}@{dep['version']} ({vuln_id})",
+                severity,
+                f"{vuln.get('summary', '')} Detected during routine scheduled scan.",
+            )
 
 
 @app.post("/v1/scan-dependencies")
@@ -536,3 +618,29 @@ async def report_activity(
         return {"status": "anomaly_detected", "event_count": event_count, "message": "This activity pattern is unusual and has been flagged."}
 
     return {"status": "recorded", "event_count": event_count}
+
+
+SCAN_INTERVAL_SECONDS = 300
+background_monitor_task: asyncio.Task | None = None
+
+
+async def background_monitor_loop():
+    while True:
+        try:
+            await rescan_tracked_dependencies()
+        except Exception as exc:
+            print(f"Scheduled dependency rescan error: {exc}")
+
+        await asyncio.sleep(SCAN_INTERVAL_SECONDS)
+
+
+@app.on_event("startup")
+async def start_background_monitor():
+    global background_monitor_task
+    background_monitor_task = asyncio.create_task(background_monitor_loop())
+
+
+@app.on_event("shutdown")
+async def stop_background_monitor():
+    if background_monitor_task:
+        background_monitor_task.cancel()
