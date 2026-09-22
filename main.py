@@ -93,7 +93,9 @@ def create_finding(project_id: str, title: str, severity: str, detail: str):
 async def send_alert_email(project_id: str, title: str, severity: str, detail: str):
     """Send a real email the moment a critical/high finding is created."""
     if not RESEND_API_KEY:
+        print("ALERT EMAIL SKIPPED: RESEND_API_KEY is not set in this environment.")
         return
+    print(f"ALERT EMAIL: attempting to send for project {project_id}...")
 
     project_result = (
         supabase.table("projects")
@@ -115,7 +117,7 @@ async def send_alert_email(project_id: str, title: str, severity: str, detail: s
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(
+            resp = await client.post(
                 "https://api.resend.com/emails",
                 headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
                 json={
@@ -130,6 +132,7 @@ async def send_alert_email(project_id: str, title: str, severity: str, detail: s
                     ),
                 },
             )
+            print(f"ALERT EMAIL: Resend responded {resp.status_code}: {resp.text}")
     except Exception as exc:
         print(f"Alert email failed: {exc}")
 
